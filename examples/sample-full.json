@@ -1,0 +1,39 @@
+{
+  "info": {
+    "id": "ses_sample000000000000000000000001",
+    "title": "Sample session (full)",
+    "directory": "/home/user/project",
+    "agent": "build",
+    "model": {"id": "deepseek-v4-pro", "providerID": "deepseek", "variant": "max"}
+  },
+  "messages": [
+    {
+      "info": {"role": "user", "time": {"created": 1700000000000}},
+      "parts": [{"type": "text", "text": "What is in this directory?"}]
+    },
+    {
+      "info": {"role": "assistant", "time": {"created": 1700000001000}},
+      "parts": [
+        {"type": "step-start"},
+        {"type": "reasoning", "text": "The user wants a directory listing. I should run ls."},
+        {"type": "text", "text": "Let me check the directory contents."},
+        {"type": "tool", "tool": "bash", "callID": "call_00_sample0001",
+         "state": {"status": "completed", "input": {"command": "ls -la"},
+                   "output": "total 8\ndrwxr-xr-x 2 user user 4096 Jan 1 00:00 .\ndrwxr-xr-x 3 user user 4096 Jan 1 00:00 ..\n-rw-r--r-- 1 user user 12 Jan 1 00:00 README.md"}},
+        {"type": "step-finish"}
+      ]
+    },
+    {
+      "info": {"role": "user", "time": {"created": 1700000002000}},
+      "parts": [{"type": "text", "text": "Thanks!"}]
+    },
+    {
+      "info": {"role": "assistant", "time": {"created": 1700000003000}},
+      "parts": [
+        {"type": "step-start"},
+        {"type": "text", "text": "You're welcome!"},
+        {"type": "step-finish"}
+      ]
+    }
+  ]
+}

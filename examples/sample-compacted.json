@@ -1,0 +1,41 @@
+{
+  "info": {
+    "id": "ses_sample000000000000000000000002",
+    "title": "Sample session (compacted)",
+    "directory": "/home/user/project",
+    "agent": "build",
+    "model": {"id": "deepseek-v4-pro", "providerID": "deepseek", "variant": "max"}
+  },
+  "messages": [
+    {
+      "info": {"role": "user", "time": {"created": 1700000000000}},
+      "parts": [{"type": "text", "text": "Help me set up a Python project."}]
+    },
+    {
+      "info": {"role": "assistant", "time": {"created": 1700000001000}},
+      "parts": [
+        {"type": "step-start"},
+        {"type": "text", "text": "Here is a summary of what we did so far: created pyproject.toml, added pytest, and wrote the first test."},
+        {"type": "step-finish"}
+      ]
+    },
+    {
+      "info": {"role": "user", "time": {"created": 1700000002000}},
+      "parts": [
+        {"type": "compaction", "auto": false, "tail_start_id": "msg_sample0000000000000000000003"}
+      ]
+    },
+    {
+      "info": {"role": "user", "time": {"created": 1700000003000}, "id": "msg_sample0000000000000000000003"},
+      "parts": [{"type": "text", "text": "Now let's add a CLI entry point."}]
+    },
+    {
+      "info": {"role": "assistant", "time": {"created": 1700000004000}},
+      "parts": [
+        {"type": "step-start"},
+        {"type": "text", "text": "Added `cli.py` with argparse."},
+        {"type": "step-finish"}
+      ]
+    }
+  ]
+}
