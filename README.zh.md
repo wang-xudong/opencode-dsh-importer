@@ -47,20 +47,33 @@ python3 opencode-to-dsh.py 会话导出.json ./out --validate
 
 | 参数 | 说明 |
 |---|---|
-| `--mode full\|tail` | 导入模式。默认:导出含 compaction 标记则 `tail`,否则 `full`。 |
+| `--mode full\|tail\|compact` | 导入模式。默认:导出含 compaction 标记则 `tail`,否则 `full`。 |
 | `--sid session-xxx` | 固定会话 ID(默认随机)。便于原位替换。 |
 | `--cwd /path` | 覆盖工作目录(默认取导出的 `directory`,再兜底当前目录)。 |
-| `--title 标题` | 覆盖会话标题(tail 模式自动加 "(续聊版)" 后缀)。 |
+| `--title 标题` | 覆盖会话标题(`tail` 自动加 "(续聊版)",`compact` 自动加 "(压缩版)")。 |
 | `--tz 时区` | 用户消息 source 中的时区(默认自动探测本机)。 |
 | `--model 模型ID` | 覆盖模型标识(默认取导出的 `model.id`)。 |
 | `--provider 提供方` | 覆盖 provider 标识(默认 `deepseek-official`)。 |
 | `--validate` | 转换后运行 `validate.mjs`(需与本脚本同目录)。 |
 | `--export-out 路径` | 额外写出过滤后的中间导出 JSON。 |
 
-### 两种模式
+### 三种模式
 
 - **full**:导入全部历史。适合小会话或只读归档。
 - **tail**:用于在 opencode 中压缩过的长会话。找到最后一次压缩的 `tail_start_id`,只导入其后的消息,并在开头插入一条合成的用户消息,内容为压缩前的助手总结(每个压缩点向前最多 10 条消息内找最近的助手总结文本,每条上限 800 字符)。这复刻了模型在 opencode 中实际看到的上下文,续聊不会撑爆上下文窗口。
+- **compact**:全保真版本——导入**全部**历史(UI 里可浏览完整记录),并为**每个 opencode 压缩点在压缩发生的原位置**插入一组与 DSH 原生一致的 compaction 事务:`compaction/start` → `compaction/summary` → 携带 `surfaceOp: {op: 'replace'}` 的 checkpoint `user/message` → `compaction/end`,与 `dsh-compaction-basic` 的事件编排完全一致。每个 checkpoint 阴影掉当时折叠面上的前置节点:模型上下文 = `[最后一个摘要 checkpoint + 尾部]`,UI 转录保留全部消息、每个"上下文已压缩"标记出现在正确位置。摘要优先复用 opencode 自身的相邻摘要消息(`## Objective …`),老导出无此消息时退化为拼合的压缩前总结;阴影价与 `dsh-token-meter` 同一定价器,上下文投影恒非负。真实数据(24.7 MB 导出、2,861 条消息、4 次压缩)实测:4 个 checkpoint,派生上下文 10.7 MB → 1.5 MB(13.8%)。
+
+### 导出格式兼容
+
+按压缩标记自动识别两种 opencode 导出格式:
+- **opencode 1.17**:`compaction` part 带 `tail_start_id`(保留窗口首条消息);边界从它开始,忠实于 opencode 的实际保留行为。
+- **opencode 1.18**:无 `tail_start_id`;标记后的相邻 assistant 消息即真实摘要,尾部从摘要之后开始。
+
+纯压缩标记消息(无文本内容)在所有模式下跳过。
+
+### 工具名映射
+
+导入时把 opencode 工具名映射为 DSH 命名:`websearch → web_search`、`webfetch → web_fetch`、`question → ask_user_question`、`todowrite → todo_write`、`task → subagent`。两侧同名的(`read`、`write`、`edit`、`bash`、`grep`、`glob` 等)原样保留,未知名保持原样。
 
 ## 安装到 DSH
 

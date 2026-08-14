@@ -47,10 +47,10 @@ python3 opencode-to-dsh.py session-export.json ./out --validate
 
 | Option | Description |
 |---|---|
-| `--mode full\|tail` | Import mode. Default: `tail` when the export contains `compaction` markers, else `full`. |
+| `--mode full\|tail\|compact` | Import mode. Default: `tail` when the export contains `compaction` markers, else `full`. |
 | `--sid session-xxx` | Fixed session ID (default: random). Useful for in-place replacement. |
 | `--cwd /path` | Override the workspace directory (default: the export's `directory`, then the current directory). |
-| `--title 标题` | Override the session title (`tail` mode appends " (续聊版)" / " (continuation)" suffix). |
+| `--title 标题` | Override the session title (`tail` appends " (续聊版)", `compact` appends " (压缩版)"). |
 | `--tz 时区` | Timezone recorded in user-message sources (default: auto-detected from the machine). |
 | `--model 模型ID` | Override the model identifier (default: the export's `model.id`). |
 | `--provider 提供方` | Override the provider identifier (default `deepseek-official`). |
@@ -61,6 +61,19 @@ python3 opencode-to-dsh.py session-export.json ./out --validate
 
 - **full** — imports the entire history. Suitable for small sessions or read-only archives.
 - **tail** — for long sessions compacted in opencode. Finds the last compaction's `tail_start_id`, imports only the messages after it, and inserts a synthetic first user message containing a summary composed from the assistant's pre-compaction summary texts (the last text-bearing assistant message before each compaction point, capped at 800 chars each). This replicates what the model actually saw in opencode, keeping the resume context within the context window.
+- **compact** — the full-fidelity variant: imports the **entire** history (fully browsable in the UI), then inserts a native DSH compaction transaction **per opencode compaction point, at the position where it happened** — `compaction/start` → `compaction/summary` → a checkpoint `user/message` carrying `surfaceOp: {op: 'replace'}` → `compaction/end`, mirroring `dsh-compaction-basic`'s own event choreography. Each checkpoint shadows the surface nodes live at that point, so the model's derived context is exactly `[final summary checkpoint + tail]` while the UI transcript keeps every message and every "context compacted" marker appears in the right place. Checkpoint summaries reuse opencode's own adjacent summary messages (`## Objective …`) when present, falling back to composed pre-compaction summaries; shadow prices use the same fixed estimator as `dsh-token-meter`, keeping the context-breakdown projection non-negative. Real-world result on a 24.7 MB export (2,861 messages, 4 compactions): 4 checkpoints, derived context 10.7 MB → 1.5 MB (13.8%).
+
+### Export format compatibility
+
+Two opencode export formats are detected per compaction marker:
+- **opencode 1.17**: the `compaction` part carries `tail_start_id` (the first message of the retained window); the boundary keeps every message from there on, matching opencode's actual retention.
+- **opencode 1.18**: no `tail_start_id`; the adjacent assistant message after the marker is the real summary, and the tail starts after it.
+
+Pure compaction-marker messages (no text content) are skipped in every mode.
+
+### Tool name mapping
+
+opencode tool names are mapped to DSH names on import: `websearch → web_search`, `webfetch → web_fetch`, `question → ask_user_question`, `todowrite → todo_write`, `task → subagent`. Names already shared (`read`, `write`, `edit`, `bash`, `grep`, `glob`, …) pass through unchanged; unknown names are kept verbatim.
 
 ## Installing into DSH
 

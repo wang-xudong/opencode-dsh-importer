@@ -5,8 +5,11 @@
   python3 opencode-to-dsh.py <export.json> <输出根目录> [选项]
 
 选项:
-  --mode full|tail   导入模式。默认:导出含 compaction 标记则 tail,否则 full
+  --mode full|tail|compact
+                     导入模式。默认:导出含 compaction 标记则 tail,否则 full
                      full = 导入全部历史;tail = 最后压缩点之后 + 压缩前摘要
+                     compact = 全量导入 + 末尾追加 DSH 原生 compaction 事件
+                     (历史全量可浏览,模型上下文 = 摘要 + 尾部,复刻 opencode 的压缩结构)
   --sid session-xxx  固定会话 ID(默认随机生成)
   --cwd /path        覆盖工作目录(默认取导出里的 directory,再兜底当前目录)
   --title 标题       覆盖会话标题(tail 模式默认加 " (续聊版)" 后缀)
@@ -20,8 +23,16 @@ tail 模式说明:
   opencode 长会话会被 compact 多次,模型实际上下文 = 摘要 + 尾部窗口。
   本模式自动找到最后一次压缩的 tail_start_id,只导入尾部消息,
   并从每次压缩点之前的助手总结消息中拼出摘要前缀,复刻当时的上下文结构。
+
+compact 模式说明:
+  全量导入所有消息(UI 可浏览完整历史),并在日志末尾追加与 DSH 官方
+  compaction-basic 完全一致的 compaction/start → compaction/summary →
+  摘要 user/message(surfaceOp replace)→ compaction/end 事件组:
+  用压缩前助手总结拼成的摘要"阴影"掉压缩点之前的 surface 节点,
+  模型上下文 = 摘要 checkpoint + 尾部,与 opencode 压缩后的实际上下文一致。
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -32,6 +43,52 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VALIDATOR = os.path.join(HERE, 'validate.mjs')
 SUMMARY_SOURCE_LOOKBACK = 10   # 压缩点前多少条消息内找总结
 SUMMARY_SOURCE_CAP = 800       # 每条总结素材最大字符数
+
+# opencode 工具名 → DSH 工具名(未知保持原样)
+TOOL_NAME_MAP = {
+    'websearch': 'web_search',
+    'webfetch': 'web_fetch',
+    'question': 'ask_user_question',
+    'todowrite': 'todo_write',
+    'task': 'subagent',
+}
+# 与 DSH 同名的直接放行: read/write/edit/bash/grep/glob/read_image
+
+# 与 dsh-compaction-basic 完全一致的 checkpoint 前言(官方常量)
+CHECKPOINT_PREAMBLE = (
+    'This is an automatically generated checkpoint condensing an earlier span of the '
+    'conversation to free up context. Treat the captured context as established background '
+    'and build on it without restating it. Continue the task directly from the messages that '
+    'follow, without acknowledging this checkpoint.'
+)
+
+# 与 dsh-token-meter 的 estimate.js 完全一致的定价启发式:
+# shadowedTokenCount 必须与投影累计同源,否则 replace 扣减会把 messageTokens 扣成负数。
+_CHARS_PER_TOKEN = 4
+_BLOCK_OVERHEAD = 4
+_ROLE_OVERHEAD = 4
+
+
+def estimate_content(blocks):
+    tokens = 0
+    for b in blocks:
+        t = b.get('type')
+        if t in ('text', 'reasoning'):
+            tokens += math.ceil(len(b.get('text', '')) / _CHARS_PER_TOKEN) + _BLOCK_OVERHEAD
+        elif t == 'tool-call':
+            tokens += (math.ceil(len(b.get('name', '')) / _CHARS_PER_TOKEN)
+                       + math.ceil(len(b.get('arguments', '')) / _CHARS_PER_TOKEN)
+                       + _BLOCK_OVERHEAD)
+        elif t == 'tool-result':
+            tokens += estimate_content(b.get('content', [])) + _BLOCK_OVERHEAD
+        else:
+            tokens += _BLOCK_OVERHEAD + math.ceil(
+                len(json.dumps(b, ensure_ascii=False)) / _CHARS_PER_TOKEN)
+    return tokens
+
+
+def estimate_message(msg):
+    return estimate_content(msg.get('content', [])) + _ROLE_OVERHEAD
 
 
 def parse_args(argv):
@@ -63,8 +120,8 @@ def parse_args(argv):
             args['pos'].append(a); i += 1
     if len(args['pos']) < 2:
         raise SystemExit(__doc__)
-    if args['mode'] not in (None, 'full', 'tail'):
-        raise SystemExit(f'未知模式: {args["mode"]}(可选 full/tail)')
+    if args['mode'] not in (None, 'full', 'tail', 'compact'):
+        raise SystemExit(f'未知模式: {args["mode"]}(可选 full/tail/compact)')
     args['export'], args['root'] = args['pos'][0], args['pos'][1]
     return args
 
@@ -87,31 +144,65 @@ def detect_timezone():
     return 'UTC'
 
 
+def is_compaction_marker(m):
+    """纯压缩标记消息:只有 compaction part、没有任何文本内容。"""
+    parts = m.get('parts', [])
+    return any(p.get('type') == 'compaction' for p in parts) \
+        and not any(p.get('type') == 'text' for p in parts)
+
+
 def find_compactions(msgs):
-    """返回 [(消息索引, tail_start_id)] —— 导出里所有 compaction 标记。"""
+    """返回压缩点列表。兼容两种 opencode 导出格式:
+    - 旧格式:compaction part 带 tail_start_id(尾部起点消息 id)
+    - 新格式:无 tail_start_id,尾部从摘要之后开始
+    两种格式的压缩标记后都紧跟一条 assistant 摘要消息(## Objective...),
+    优先取它作为 checkpoint 摘要;边界:有 tail_start_id 用它,否则用标记+2。
+    每项: {marker_idx, boundary_orig, tail_start_id, summary_text}
+    """
     found = []
     for i, m in enumerate(msgs):
         for p in m.get('parts', []):
-            if p.get('type') == 'compaction':
-                found.append((i, p.get('tail_start_id')))
+            if p.get('type') != 'compaction':
+                continue
+            tail = p.get('tail_start_id')
+            summary_text = None
+            if i + 1 < len(msgs):
+                nxt = msgs[i + 1]
+                if nxt['info'].get('role') == 'assistant':
+                    summary_text = next((p.get('text', '') for p in nxt.get('parts', [])
+                                         if p.get('type') == 'text'), None)
+            if tail:
+                boundary_orig = next((j for j, mm in enumerate(msgs)
+                                      if mm['info'].get('id') == tail), None)
+            else:
+                boundary_orig = i + 2 if i + 1 < len(msgs) else i + 1
+            found.append({'marker_idx': i, 'boundary_orig': boundary_orig,
+                          'tail_start_id': tail, 'summary_text': summary_text})
     return found
 
 
-def compose_summary(msgs, compactions):
-    """从每个压缩点之前的助手总结消息中拼摘要。"""
+def compose_summary_at(msgs, idx):
+    """单个压缩点前的助手总结(旧格式无相邻摘要时使用)。"""
+    for j in range(idx - 1, max(-1, idx - 1 - SUMMARY_SOURCE_LOOKBACK), -1):
+        if j < 0:
+            break
+        m = msgs[j]
+        if m['info'].get('role') != 'assistant':
+            continue
+        text = next((p.get('text', '') for p in m.get('parts', [])
+                     if p.get('type') == 'text'), None)
+        if text:
+            return f'【压缩前总结】\n{text[:SUMMARY_SOURCE_CAP]}'
+    return None
+
+
+def compose_summary_all(msgs, compactions):
+    """拼所有压缩点的摘要(tail 模式的前缀用)。"""
     parts = []
-    for n, (idx, _) in enumerate(compactions, start=1):
-        for j in range(idx - 1, max(-1, idx - 1 - SUMMARY_SOURCE_LOOKBACK), -1):
-            if j < 0:
-                break
-            m = msgs[j]
-            if m['info'].get('role') != 'assistant':
-                continue
-            text = next((p.get('text', '') for p in m.get('parts', [])
-                         if p.get('type') == 'text'), None)
-            if text:
-                parts.append(f'【第 {n} 次压缩前的总结】\n{text[:SUMMARY_SOURCE_CAP]}')
-                break
+    for n, c in enumerate(compactions, start=1):
+        text = c.get('summary_text') or compose_summary_at(msgs, c['marker_idx'])
+        if text:
+            parts.append(f'【第 {n} 次压缩】\n{text[:SUMMARY_SOURCE_CAP]}')
     if not parts:
         return None
     header = '[本会话前半段已在 opencode 中压缩,以下为压缩前的关键总结,供延续上下文]\n\n'
@@ -120,13 +211,15 @@ def compose_summary(msgs, compactions):
 
 def build_messages(msgs, compactions, mode):
     """按模式过滤消息,返回 (消息列表, 标题后缀, 是否插入了摘要)。"""
+    # 所有模式:跳过纯压缩标记消息(只有 compaction part、无文本)
+    filtered = [m for i, m in enumerate(msgs) if not is_compaction_marker(m)]
     if mode == 'tail' and compactions:
-        last_tail = compactions[-1][1]
-        start = next(i for i, m in enumerate(msgs) if m['info'].get('id') == last_tail)
-        summary = compose_summary(msgs, compactions)
-        tail = msgs[start:]
+        last = compactions[-1]
+        start = last['boundary_orig'] if last['boundary_orig'] is not None else 0
+        tail = [m for m in msgs[start:] if not is_compaction_marker(m)]
+        summary = last['summary_text'] or compose_summary_all(msgs, compactions)
         if summary:
-            first_time = tail[0]['info'].get('time', {}).get('created')
+            first_time = tail[0]['info'].get('time', {}).get('created') if tail else None
             synth = {'info': {'role': 'user',
                               'time': {'created': first_time - 1000 if first_time else None}},
                      'parts': [{'type': 'text', 'text': summary}]}
@@ -134,7 +227,14 @@ def build_messages(msgs, compactions, mode):
                 del synth['info']['time']
             return [synth] + tail, ' (续聊版)', True
         return tail, ' (续聊版)', False
-    return msgs, '', False
+    if mode == 'compact':
+        # 跳过相邻摘要消息(其文本进入 checkpoint,新旧格式都适用)
+        skip = {c['marker_idx'] + 1 for c in compactions
+                if c['summary_text'] is not None}
+        filtered = [m for i, m in enumerate(msgs)
+                    if i not in skip and not is_compaction_marker(m)]
+        return filtered, ' (压缩版)', False
+    return filtered, '', False
 
 
 def ev(events, type_, data, base):
@@ -200,7 +300,7 @@ def convert(messages, title, cwd, model_id, session_id, base, provider='deepseek
                     continue
                 state = p.get('state') or {}
                 call_id = p.get('callID') or ('call_' + uuid.uuid4().hex)
-                name = p.get('tool') or 'unknown'
+                name = TOOL_NAME_MAP.get(p.get('tool') or 'unknown', p.get('tool') or 'unknown')
                 inp = state.get('input', p.get('input'))
                 args = json.dumps(inp, ensure_ascii=False, separators=(',', ':')) if inp is not None else '{}'
                 tool_infos.append((p, state, call_id, name, args))
@@ -298,6 +398,95 @@ def main():
 
     events = convert(messages, title, cwd, model_id, session_id, base,
                      provider=args['provider'], tz=tz)
+
+    # compact 模式:为每个压缩点生成一组 DSH 原生 compaction 事件
+    # (start → summary → checkpoint(replace) → end),插在压缩发生的位置,
+    # 阴影掉当时折叠面上所有前置节点 —— UI 里每个压缩标记出现在正确位置,
+    # 模型上下文 = 最后一个摘要 checkpoint + 尾部。
+    if mode == 'compact' and compactions:
+        comp_turns = []
+        for c in compactions:
+            b = c['boundary_orig']
+            if b is not None and b < len(msgs):
+                bid = msgs[b]['info'].get('id')
+                fi = next((j for j, m in enumerate(messages)
+                           if m['info'].get('id') == bid), None)
+                if fi is not None:
+                    comp_turns.append({'boundary_turn': fi + 1,
+                                       'marker_idx': c['marker_idx'],
+                                       'summary_text': c['summary_text'],
+                                       'tail_start_id': c['tail_start_id']})
+        if comp_turns:
+            out = []
+            surf = {}    # seq -> 事件(surface 三类)
+            nodes = []   # 折叠时点的 surface 节点 seq(模拟 fold)
+            cur_turn = 0
+            ci = 0
+
+            def put(e):
+                e['seq'] = len(out)
+                e['time'] = int(base + len(out))
+                out.append(e)
+                return e
+
+            for e in events:
+                if e['type'] == 'turn/start':
+                    cur_turn = e['data']['turn']
+                    while ci < len(comp_turns) and comp_turns[ci]['boundary_turn'] == cur_turn:
+                        c = comp_turns[ci]
+                        shadowed = list(nodes)
+                        if shadowed:
+                            start, end = shadowed[0], shadowed[-1]
+                            summary_text = (c['summary_text']
+                                            or compose_summary_at(msgs, c['marker_idx'])
+                                            or 'Imported opencode session: history before this compaction boundary.')
+                            # 阴影价必须与 token-meter 投影累计同源(同一启发式估计器)
+                            shadowed_token_count = 0
+                            for s in shadowed:
+                                se = surf.get(s)
+                                if se is None:
+                                    continue
+                                if se['type'] == 'user/message':
+                                    shadowed_token_count += estimate_message(se['data'])
+                                else:
+                                    shadowed_token_count += estimate_message(se['data']['message'])
+                            compaction_id = str(uuid.uuid4())
+                            ev_start = put({'type': 'compaction/start',
+                                            'data': {'compactionId': compaction_id, 'turn': None}})
+                            ev_summary = put({'type': 'compaction/summary', 'data': {
+                                'compactionId': compaction_id,
+                                'summary': [{'type': 'text', 'text': summary_text}],
+                                'shadowedRange': {'start': start, 'end': end},
+                                'shadowedSeqs': shadowed,
+                                'shadowedTokenCount': shadowed_token_count,
+                                'provider': args['provider'],
+                                'model': model_id,
+                            }})
+                            ck = put({'type': 'user/message', 'data': {
+                                'id': str(uuid.uuid4()),
+                                'role': 'user',
+                                'content': [
+                                    {'type': 'text',
+                                     'text': f'{CHECKPOINT_PREAMBLE}\n\n<compacted-summary>'},
+                                    {'type': 'text', 'text': summary_text},
+                                    {'type': 'text', 'text': '</compacted-summary>'},
+                                ],
+                                'source': {'kind': 'plugin', 'plugin': 'compact',
+                                           'compactionId': compaction_id},
+                            }})
+                            ck['surfaceOp'] = {'op': 'replace', 'start': start, 'end': end}
+                            ck['sourceEventSeqs'] = [ev_start['seq'], ev_summary['seq'], *shadowed]
+                            put({'type': 'compaction/end',
+                                 'data': {'compactionId': compaction_id, 'turn': None}})
+                            nodes = [ck['seq']]
+                            surf[ck['seq']] = ck
+                        ci += 1
+                put(e)
+                if e['type'] in ('user/message', 'assistant/message', 'tool/result'):
+                    nodes.append(e['seq'])
+                    surf[e['seq']] = e
+            events = out
+
     header = {'type': 'session', 'version': 0, 'id': session_id, 'createdAt': base,
               'cwd': cwd, 'delegationDepth': 0, 'agentPreset': 'standard'}
     final = write_log(args['root'], cwd, session_id, header, events)
